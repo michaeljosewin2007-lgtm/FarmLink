@@ -16,7 +16,7 @@ The application has a React/Vite frontend and an Express API. Local development 
 
 - Publish crop requirements, quantities, purchasing preferences, and expected prices.
 - Discover matching listings and farmers.
-- View explanations for why listings match requirements.
+- Match buyer requirements with relevant crop listings and see why listings match.
 
 ### Communication and transactions
 
@@ -28,7 +28,7 @@ The application has a React/Vite frontend and an Express API. Local development 
 
 - Register and sign in with role-oriented farmer and buyer experiences.
 - Support Google sign-in, account verification, and listing-management workflows.
-- Use Gemini-powered assistance and language support when backend provider credentials are configured.
+- Use Gemini-powered assistance and language support when backend provider credentials are configured, helping make the marketplace accessible to people with different language preferences.
 
 ## Technology
 
@@ -41,6 +41,7 @@ The application has a React/Vite frontend and an Express API. Local development 
 | Supabase Storage | Optional cloud image and private chat-attachment storage |
 | Google OAuth | Optional Google sign-in |
 | Google Gemini API | Optional assistant and translation features |
+| Git and GitHub | Version control and source-code hosting |
 
 ## Project structure
 
@@ -76,18 +77,25 @@ This is a simplified overview and does not list every project file.
 - npm.
 - Google OAuth credentials or a Gemini API key only if you want to use those optional features.
 
-### 1. Install backend dependencies
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/michaeljosewin2007-lgtm/FarmLink.git
+cd FarmLink
+```
+
+### 2. Install backend dependencies
 
 ```bash
 cd backend
 npm install
 ```
 
-### 2. Configure the backend
+### 3. Configure the backend
 
 Copy `backend/.env.example` to `backend/.env` and set the values needed for your local setup. By default, leave `DATABASE_URL` unset to use the local SQLite database. Keep API keys, OAuth secrets, JWT secrets, and production credentials in the backend environment only.
 
-### 3. Start the backend
+### 4. Start the backend
 
 From the `backend/` directory:
 
@@ -97,7 +105,7 @@ npm start
 
 The local API uses port 4000 by default. If that port is already occupied, stop the other process using it or set `PORT` to an available port.
 
-### 4. Install and start the frontend
+### 5. Install and start the frontend
 
 In a second terminal:
 
@@ -109,7 +117,7 @@ npm run dev
 
 Open the local URL printed by Vite, usually `http://localhost:5173`. The development server proxies API requests to the local backend. If you use a non-default backend port, update the Vite proxy in `frontend/vite.config.js` to match.
 
-### 5. Run backend tests
+### 6. Run backend tests
 
 From `backend/`:
 
@@ -122,6 +130,10 @@ npm test
 Backend and frontend environment-variable examples are provided in `backend/.env.example` and `frontend/.env.example`. Never put database URLs, service-role keys, JWT secrets, Gemini keys, or OAuth secrets into frontend `VITE_*` variables or commit them to version control.
 
 The deployment guide describes a manual, free-first Render, Neon, and Supabase setup. It does not provision services automatically. A cloud database starts empty: local SQLite records and local uploads are not exported or copied. Review provider quotas and free-tier limitations before deploying.
+
+## Future improvements
+
+Potential areas for future work include more advanced matching and recommendations, expanded language support, improved mobile accessibility, and additional analytics and regression coverage.
 
 ## Security and privacy
 
