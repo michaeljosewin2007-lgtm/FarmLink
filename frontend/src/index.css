@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { scroll-behavior: smooth; }
+body { font-family: 'Inter', ui-sans-serif, system-ui, sans-serif; }
+
+@layer components {
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3 text-base font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed; }
+  .btn-primary { @apply btn bg-brand-600 text-white hover:bg-brand-700 focus:ring-brand-500; }
+  .btn-secondary { @apply btn bg-white text-brand-700 border-2 border-brand-600 hover:bg-brand-50 focus:ring-brand-500; }
+  .btn-ghost { @apply btn bg-transparent text-gray-700 hover:bg-gray-100 focus:ring-gray-300; }
+  .btn-danger { @apply btn bg-red-600 text-white hover:bg-red-700 focus:ring-red-500; }
+  .btn-sm { @apply px-3 py-2 text-sm rounded-lg; }
+  .card { @apply bg-white rounded-2xl shadow-card border border-gray-100; }
+  .input { @apply w-full rounded-xl border border-gray-300 px-4 py-3 text-base focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none transition; }
+  .label { @apply block text-sm font-medium text-gray-700 mb-1.5; }
+  .badge { @apply inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold; }
+  .badge-verified { @apply badge bg-brand-100 text-brand-700; }
+  .badge-pending { @apply badge bg-amber-100 text-amber-700; }
+  .badge-unverified { @apply badge bg-gray-100 text-gray-600; }
+  .container-page { @apply max-w-7xl mx-auto px-4 sm:px-6 lg:px-8; }
+}

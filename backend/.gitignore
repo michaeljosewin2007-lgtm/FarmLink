@@ -1,0 +1,6 @@
+node_modules/
+farmlink.db
+farmlink.db-journal
+uploads/crops/*
+uploads/profiles/*
+.env
