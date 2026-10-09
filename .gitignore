@@ -6,3 +6,4 @@ backend/uploads/
 backend/private-uploads/
 *.env
 Farmlink-Marketplace.zip
+/FARMERS_MARKETPLACE
