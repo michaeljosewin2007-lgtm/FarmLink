@@ -1,14 +1,43 @@
 const db = require('../database/db');
+const fs = require('node:fs/promises');
 const { isNonEmptyString, isPositiveNumber } = require('../utils/validators');
 const { analyzePrice } = require('../services/marketPrice.service');
+const { wrapAsyncHandlers } = require('../utils/asyncHandler');
+const { getStorageBuckets, storeImage, removeObject } = require('../services/objectStorage.service');
 
-function attachImages(listing) {
-  const images = db.prepare('SELECT id, image_url, sort_order FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC').all(listing.id);
+async function cleanupUploadedImages(uploadedImages, bucket) {
+  const results = await Promise.allSettled(uploadedImages.map(({ file, image }) => image?.key
+    ? removeObject(image.provider, image.key, bucket)
+    : file.path ? fs.unlink(file.path) : Promise.resolve()));
+  for (const result of results) {
+    if (result.status === 'rejected' && result.reason.code !== 'ENOENT') {
+      console.error('[FarmLink crop image] cleanup failed', result.reason.code || 'UNKNOWN');
+    }
+  }
+}
+
+async function storeListingImages(files) {
+  const stored = [];
+  try {
+    for (const file of files || []) {
+      const item = { file, image: null };
+      stored.push(item);
+      item.image = await storeImage(file, 'crops');
+    }
+    return stored;
+  } catch (error) {
+    if (stored.length) await cleanupUploadedImages(stored, getStorageBuckets()?.publicBucket);
+    throw error;
+  }
+}
+
+async function attachImages(listing) {
+  const images = await db.prepare('SELECT id, image_url, sort_order FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC').all(listing.id);
   return { ...listing, images };
 }
 
-function createListing(req, res) {
-  const farmer = db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
+async function createListing(req, res) {
+  const farmer = await db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
   if (!farmer) return res.status(404).json({ error: 'Farmer profile not found.' });
 
   const {
@@ -21,34 +50,42 @@ function createListing(req, res) {
   if (!isPositiveNumber(expected_price)) return res.status(400).json({ error: 'Please enter a valid expected price.' });
   if (!isNonEmptyString(location)) return res.status(400).json({ error: 'Please enter the crop location.' });
 
-  const info = db.prepare(`
+  const uploadedImages = await storeListingImages(req.files);
+  let created;
+  try {
+    created = await db.withTransaction(async (tx) => {
+    const info = await tx.prepare(`
     INSERT INTO crop_listings
       (farmer_id, crop_name, category, quantity, unit, quality_grade, expected_price, price_unit, location, district, state, farming_method, certifications, harvest_date, available_from_date, description)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-  `).run(
+    `).run(
     farmer.id, crop_name.trim(), category || 'Other', Number(quantity), unit || 'quintal',
     quality_grade || 'Grade A', Number(expected_price), price_unit || 'per quintal',
     location.trim(), district || farmer.district || null, state || farmer.state || 'Tamil Nadu',
     farming_method || 'Conventional', certifications || null, harvest_date || null,
     available_from_date || null, description || null
-  );
-
-  const listingId = info.lastInsertRowid;
-
-  if (req.files && req.files.length) {
-    const insertImg = db.prepare('INSERT INTO crop_images (listing_id, image_url, sort_order) VALUES (?, ?, ?)');
-    req.files.forEach((file, idx) => {
-      insertImg.run(listingId, `/uploads/crops/${file.filename}`, idx);
+    );
+    const listingId = info.lastInsertRowid;
+    if (uploadedImages.length) {
+      for (const [index, { image }] of uploadedImages.entries()) {
+        await tx.prepare(`
+          INSERT INTO crop_images (listing_id, image_url, sort_order, storage_key, storage_provider, mime_type, size_bytes)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(listingId, image.url, index, image.key, image.provider, image.mimeType, image.size);
+      }
+    }
+    return tx.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listingId);
     });
+  } catch (error) {
+    await cleanupUploadedImages(uploadedImages, getStorageBuckets()?.publicBucket);
+    throw error;
   }
-
-  const listing = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listingId);
-  res.status(201).json({ listing: attachImages(listing) });
+  res.status(201).json({ listing: await attachImages(created) });
 }
 
-function ownershipCheck(req, res) {
-  const farmer = db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
-  const listing = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
+async function ownershipCheck(req, res) {
+  const farmer = await db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
+  const listing = await db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
   if (!listing) {
     res.status(404).json({ error: 'Listing not found.' });
     return null;
@@ -60,8 +97,8 @@ function ownershipCheck(req, res) {
   return listing;
 }
 
-function updateListing(req, res) {
-  const listing = ownershipCheck(req, res);
+async function updateListing(req, res) {
+  const listing = await ownershipCheck(req, res);
   if (!listing) return;
 
   const allowed = [
@@ -78,79 +115,98 @@ function updateListing(req, res) {
     }
   }
 
-  if (updates.length > 0) {
-    updates.push("updated_at = datetime('now')");
-    values.push(listing.id);
-    db.prepare(`UPDATE crop_listings SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-  }
-
-  // Add new uploaded images
-  if (req.files && req.files.length) {
-    const existingCount = db.prepare('SELECT COUNT(*) c FROM crop_images WHERE listing_id = ?').get(listing.id).c;
-    const insertImg = db.prepare('INSERT INTO crop_images (listing_id, image_url, sort_order) VALUES (?, ?, ?)');
-    req.files.forEach((file, idx) => {
-      insertImg.run(listing.id, `/uploads/crops/${file.filename}`, existingCount + idx);
+  const uploadedImages = await storeListingImages(req.files);
+  try {
+    await db.withTransaction(async (tx) => {
+      if (updates.length > 0) {
+        updates.push("updated_at = datetime('now')");
+        values.push(listing.id);
+        await tx.prepare(`UPDATE crop_listings SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+      }
+      if (uploadedImages.length) {
+        const existingCount = (await tx.prepare('SELECT COUNT(*) c FROM crop_images WHERE listing_id = ?').get(listing.id)).c;
+        for (const [index, { image }] of uploadedImages.entries()) {
+          await tx.prepare(`
+            INSERT INTO crop_images (listing_id, image_url, sort_order, storage_key, storage_provider, mime_type, size_bytes)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(listing.id, image.url, existingCount + index, image.key, image.provider, image.mimeType, image.size);
+        }
+      }
     });
+  } catch (error) {
+    await cleanupUploadedImages(uploadedImages, getStorageBuckets()?.publicBucket);
+    throw error;
   }
 
-  const updated = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listing.id);
-  res.json({ listing: attachImages(updated) });
+  const updated = await db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listing.id);
+  res.json({ listing: await attachImages(updated) });
 }
 
-function deleteCropImage(req, res) {
-  const listing = ownershipCheck(req, res);
+async function deleteCropImage(req, res) {
+  const listing = await ownershipCheck(req, res);
   if (!listing) return;
 
-  const image = db.prepare('SELECT * FROM crop_images WHERE id = ? AND listing_id = ?').get(req.params.imageId, listing.id);
+  const image = await db.prepare('SELECT * FROM crop_images WHERE id = ? AND listing_id = ?').get(req.params.imageId, listing.id);
   if (!image) return res.status(404).json({ error: 'Image not found.' });
 
-  db.prepare('DELETE FROM crop_images WHERE id = ?').run(image.id);
+  await db.prepare('DELETE FROM crop_images WHERE id = ?').run(image.id);
+  if (image.storage_key) {
+    const buckets = getStorageBuckets();
+    await removeObject(image.storage_provider, image.storage_key, buckets?.publicBucket);
+  }
   res.json({ success: true });
 }
 
-function setStatus(req, res) {
-  const listing = ownershipCheck(req, res);
+async function setStatus(req, res) {
+  const listing = await ownershipCheck(req, res);
   if (!listing) return;
   const { status } = req.body;
   if (!['ACTIVE', 'PAUSED', 'SOLD'].includes(status)) {
     return res.status(400).json({ error: 'Invalid status. Use ACTIVE, PAUSED, or SOLD.' });
   }
-  db.prepare("UPDATE crop_listings SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, listing.id);
-  const updated = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listing.id);
-  res.json({ listing: attachImages(updated) });
+  await db.prepare("UPDATE crop_listings SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, listing.id);
+  const updated = await db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(listing.id);
+  res.json({ listing: await attachImages(updated) });
 }
 
-function deleteListing(req, res) {
-  const listing = ownershipCheck(req, res);
+async function deleteListing(req, res) {
+  const listing = await ownershipCheck(req, res);
   if (!listing) return;
-  db.prepare('DELETE FROM crop_listings WHERE id = ?').run(listing.id);
+  const images = await db.prepare('SELECT storage_key, storage_provider FROM crop_images WHERE listing_id = ?').all(listing.id);
+  await db.prepare('DELETE FROM crop_listings WHERE id = ?').run(listing.id);
+  const buckets = getStorageBuckets();
+  const cleanupResults = await Promise.allSettled(images.filter((image) => image.storage_key).map((image) =>
+    removeObject(image.storage_provider, image.storage_key, buckets?.publicBucket)));
+  for (const result of cleanupResults) {
+    if (result.status === 'rejected') console.error('[FarmLink crop image] cleanup failed', result.reason.code || 'UNKNOWN');
+  }
   res.json({ success: true });
 }
 
-function myListings(req, res) {
-  const farmer = db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
+async function myListings(req, res) {
+  const farmer = await db.prepare('SELECT * FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
   if (!farmer) return res.status(404).json({ error: 'Farmer profile not found.' });
-  const listings = db.prepare('SELECT * FROM crop_listings WHERE farmer_id = ? ORDER BY created_at DESC').all(farmer.id);
-  res.json({ listings: listings.map(attachImages) });
+  const listings = await db.prepare('SELECT * FROM crop_listings WHERE farmer_id = ? ORDER BY created_at DESC').all(farmer.id);
+  res.json({ listings: await Promise.all(listings.map(attachImages)) });
 }
 
-function getListingDetail(req, res) {
-  const listing = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
+async function getListingDetail(req, res) {
+  const listing = await db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
   if (!listing) return res.status(404).json({ error: 'Listing not found.' });
 
-  db.prepare('UPDATE crop_listings SET views = views + 1 WHERE id = ?').run(listing.id);
-  const withImages = attachImages({ ...listing, views: listing.views + 1 });
+  await db.prepare('UPDATE crop_listings SET views = views + 1 WHERE id = ?').run(listing.id);
+  const withImages = await attachImages({ ...listing, views: listing.views + 1 });
   
-  const farmer = db.prepare('SELECT id, user_id, full_name, farm_name, location, district, state, verification_status, profile_photo_url, experience_years FROM farmer_profiles WHERE id = ?').get(listing.farmer_id);
-  const ratingRow = db.prepare(`SELECT AVG(rating) avg_rating, COUNT(*) cnt FROM reviews WHERE reviewee_user_id = ?`).get(farmer.user_id);
+  const farmer = await db.prepare('SELECT id, user_id, full_name, farm_name, location, district, state, verification_status, profile_photo_url, experience_years FROM farmer_profiles WHERE id = ?').get(listing.farmer_id);
+  const ratingRow = await db.prepare(`SELECT CAST(AVG(rating) AS DOUBLE PRECISION) avg_rating, COUNT(*) cnt FROM reviews WHERE reviewee_user_id = ?`).get(farmer.user_id);
 
-  const completedTradesCount = db.prepare(`SELECT COUNT(*) c FROM transactions WHERE farmer_id = ? AND status = 'COMPLETED'`).get(farmer.id).c;
+  const completedTradesCount = (await db.prepare(`SELECT COUNT(*) c FROM transactions WHERE farmer_id = ? AND status = 'COMPLETED'`).get(farmer.id)).c;
 
   let isSaved = false;
   if (req.user && req.user.role === 'BUYER') {
-    const buyer = db.prepare('SELECT id FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+    const buyer = await db.prepare('SELECT id FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
     if (buyer) {
-      isSaved = !!db.prepare('SELECT 1 FROM saved_listings WHERE buyer_id = ? AND listing_id = ?').get(buyer.id, listing.id);
+      isSaved = !!(await db.prepare('SELECT 1 FROM saved_listings WHERE buyer_id = ? AND listing_id = ?').get(buyer.id, listing.id));
     }
   }
 
@@ -169,7 +225,7 @@ function getListingDetail(req, res) {
   });
 }
 
-function searchMarketplace(req, res) {
+async function searchMarketplace(req, res) {
   const {
     q, crop, location, state, category, min_quantity, quality, farming_method,
     min_price, max_price, verified_only, harvest_before, harvest_after, sort, page = 1, page_size = 12,
@@ -204,17 +260,17 @@ function searchMarketplace(req, res) {
   else if (sort === 'location') orderBy = 'cl.location ASC';
 
   const whereClause = where.join(' AND ');
-  const total = db.prepare(`
+  const total = (await db.prepare(`
     SELECT COUNT(*) c
     FROM crop_listings cl
     JOIN farmer_profiles fp ON fp.id = cl.farmer_id
     WHERE ${whereClause}
-  `).get(...params).c;
+  `).get(...params)).c;
 
   const limit = Math.min(Number(page_size) || 12, 48);
   const offset = (Math.max(Number(page) || 1, 1) - 1) * limit;
 
-  const rows = db.prepare(`
+  const rows = await db.prepare(`
     SELECT cl.*, fp.full_name as farmer_name, fp.verification_status as farmer_verification, fp.farm_name
     FROM crop_listings cl
     JOIN farmer_profiles fp ON fp.id = cl.farmer_id
@@ -223,33 +279,32 @@ function searchMarketplace(req, res) {
     LIMIT ? OFFSET ?
   `).all(...params, limit, offset);
 
-  const withImages = rows.map((r) => {
-    const cover = db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(r.id);
-    return { ...r, cover_image: cover ? cover.image_url : null };
-  });
+  const withImages = await Promise.all(rows.map(async (listing) => {
+    const cover = await db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(listing.id);
+    return { ...listing, cover_image: cover ? cover.image_url : null };
+  }));
 
   res.json({ listings: withImages, total, page: Number(page), pageSize: limit, totalPages: Math.max(Math.ceil(total / limit), 1) });
 }
 
-function saveListing(req, res) {
-  const buyer = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function saveListing(req, res) {
+  const buyer = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!buyer) return res.status(404).json({ error: 'Buyer profile not found.' });
-  const listing = db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
+  const listing = await db.prepare('SELECT * FROM crop_listings WHERE id = ?').get(req.params.id);
   if (!listing) return res.status(404).json({ error: 'Listing not found.' });
-  try {
-    db.prepare('INSERT INTO saved_listings (buyer_id, listing_id) VALUES (?, ?)').run(buyer.id, listing.id);
-  } catch (e) {}
+  await db.prepare('INSERT INTO saved_listings (buyer_id, listing_id) VALUES (?, ?) ON CONFLICT (buyer_id, listing_id) DO NOTHING')
+    .run(buyer.id, listing.id);
   res.json({ success: true, saved: true });
 }
 
-function unsaveListing(req, res) {
-  const buyer = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function unsaveListing(req, res) {
+  const buyer = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!buyer) return res.status(404).json({ error: 'Buyer profile not found.' });
-  db.prepare('DELETE FROM saved_listings WHERE buyer_id = ? AND listing_id = ?').run(buyer.id, req.params.id);
+  await db.prepare('DELETE FROM saved_listings WHERE buyer_id = ? AND listing_id = ?').run(buyer.id, req.params.id);
   res.json({ success: true, saved: false });
 }
 
-module.exports = {
+module.exports = wrapAsyncHandlers({
   createListing, updateListing, deleteCropImage, setStatus, deleteListing, myListings,
   getListingDetail, searchMarketplace, saveListing, unsaveListing,
-};
+});

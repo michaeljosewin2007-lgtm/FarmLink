@@ -1,6 +1,8 @@
 const db = require('../database/db');
 const { calculateMatch } = require('../services/matching.service');
 const { getRecentTradesForUser } = require('./transaction.controller');
+const { wrapAsyncHandlers } = require('../utils/asyncHandler');
+const { getStorageBuckets, storeImage, removeObject } = require('../services/objectStorage.service');
 
 function computeCompletion(profile) {
   const fields = ['full_name', 'profile_photo_url', 'business_name', 'location', 'district', 'state', 'buyer_type', 'crops_usually_purchased', 'phone'];
@@ -8,15 +10,15 @@ function computeCompletion(profile) {
   return Math.round((filled.length / fields.length) * 100);
 }
 
-function getOwnProfile(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function getOwnProfile(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
-  const recentTrades = getRecentTradesForUser(req.user.id);
+  const recentTrades = await getRecentTradesForUser(req.user.id);
   res.json({ profile: { ...profile, completion_pct: computeCompletion(profile) }, recentTrades });
 }
 
-function updateOwnProfile(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function updateOwnProfile(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
 
   const allowed = ['full_name', 'business_name', 'buyer_type', 'location', 'district', 'state', 'crops_usually_purchased', 'phone', 'contact_preference', 'bio'];
@@ -28,25 +30,39 @@ function updateOwnProfile(req, res) {
       values.push(req.body[key]);
     }
   }
-  if (req.file) {
-    updates.push('profile_photo_url = ?');
-    values.push(`/uploads/profiles/${req.file.filename}`);
+  const uploadedPhoto = req.file ? await storeImage(req.file, 'profiles') : null;
+  if (uploadedPhoto) {
+    updates.push('profile_photo_url = ?', 'profile_photo_storage_key = ?', 'profile_photo_storage_provider = ?', 'profile_photo_mime_type = ?', 'profile_photo_size = ?');
+    values.push(uploadedPhoto.url, uploadedPhoto.key, uploadedPhoto.provider, uploadedPhoto.mimeType, uploadedPhoto.size);
   }
-  if (updates.length === 0) return res.status(400).json({ error: 'No changes were provided.' });
+  if (updates.length === 0) {
+    if (uploadedPhoto?.key) await removeObject(uploadedPhoto.provider, uploadedPhoto.key);
+    return res.status(400).json({ error: 'No changes were provided.' });
+  }
   updates.push("updated_at = datetime('now')");
   values.push(req.user.id);
-  db.prepare(`UPDATE buyer_profiles SET ${updates.join(', ')} WHERE user_id = ?`).run(...values);
+  try {
+    await db.prepare(`UPDATE buyer_profiles SET ${updates.join(', ')} WHERE user_id = ?`).run(...values);
+  } catch (error) {
+    if (uploadedPhoto?.key) await removeObject(uploadedPhoto.provider, uploadedPhoto.key);
+    throw error;
+  }
+  if (uploadedPhoto && profile.profile_photo_storage_key) {
+    const buckets = getStorageBuckets();
+    await removeObject(profile.profile_photo_storage_provider, profile.profile_photo_storage_key, buckets?.publicBucket)
+      .catch((error) => console.error('[FarmLink profile photo] old object cleanup failed', error.code || 'UNKNOWN'));
+  }
 
-  const updated = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+  const updated = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   res.json({ profile: { ...updated, completion_pct: computeCompletion(updated) } });
 }
 
-function getBuyerMatches(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function getBuyerMatches(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
 
-  const myRequirements = db.prepare("SELECT * FROM buyer_requirements WHERE buyer_id = ? AND status = 'ACTIVE'").all(profile.id);
-  const activeListings = db.prepare(`
+  const myRequirements = await db.prepare("SELECT * FROM buyer_requirements WHERE buyer_id = ? AND status = 'ACTIVE'").all(profile.id);
+  const activeListings = await db.prepare(`
     SELECT cl.*, fp.full_name as farmer_name, fp.verification_status as farmer_verification
     FROM crop_listings cl
     JOIN farmer_profiles fp ON fp.id = cl.farmer_id
@@ -58,7 +74,7 @@ function getBuyerMatches(req, res) {
     for (const listing of activeListings) {
       const matchResult = calculateMatch(listing, reqItem);
       if (matchResult.score >= 30) {
-        const cover = db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(listing.id);
+        const cover = await db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(listing.id);
         matches.push({
           requirementId: reqItem.id,
           requirementCrop: reqItem.crop_name,
@@ -73,22 +89,22 @@ function getBuyerMatches(req, res) {
   res.json({ matches: matches.slice(0, 15) });
 }
 
-function dashboard(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function dashboard(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
 
-  const savedCount = db.prepare(`SELECT COUNT(*) c FROM saved_listings WHERE buyer_id = ?`).get(profile.id).c;
-  const activeRequirements = db.prepare(`SELECT COUNT(*) c FROM buyer_requirements WHERE buyer_id = ? AND status = 'ACTIVE'`).get(profile.id).c;
-  const totalInquiries = db.prepare(`SELECT COUNT(*) c FROM inquiries WHERE buyer_id = ?`).get(profile.id).c;
-  const activeOffers = db.prepare(`
+  const savedCount = (await db.prepare(`SELECT COUNT(*) c FROM saved_listings WHERE buyer_id = ?`).get(profile.id)).c;
+  const activeRequirements = (await db.prepare(`SELECT COUNT(*) c FROM buyer_requirements WHERE buyer_id = ? AND status = 'ACTIVE'`).get(profile.id)).c;
+  const totalInquiries = (await db.prepare(`SELECT COUNT(*) c FROM inquiries WHERE buyer_id = ?`).get(profile.id)).c;
+  const activeOffers = (await db.prepare(`
     SELECT COUNT(*) c FROM offers o
     JOIN inquiries i ON i.id = o.inquiry_id
     WHERE i.buyer_id = ? AND o.status IN ('OFFERED','COUNTERED')
-  `).get(profile.id).c;
+  `).get(profile.id)).c;
 
-  const completedTrades = getRecentTradesForUser(req.user.id);
+  const completedTrades = await getRecentTradesForUser(req.user.id);
 
-  const savedListings = db.prepare(`
+  const savedListings = await db.prepare(`
     SELECT cl.*, fp.full_name as farmer_name, fp.verification_status as farmer_verification
     FROM saved_listings sl
     JOIN crop_listings cl ON cl.id = sl.listing_id
@@ -96,12 +112,12 @@ function dashboard(req, res) {
     WHERE sl.buyer_id = ? ORDER BY sl.created_at DESC LIMIT 6
   `).all(profile.id);
 
-  const savedWithImages = savedListings.map((r) => {
-    const cover = db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(r.id);
-    return { ...r, cover_image: cover ? cover.image_url : null };
-  });
+  const savedWithImages = await Promise.all(savedListings.map(async (listing) => {
+    const cover = await db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(listing.id);
+    return { ...listing, cover_image: cover ? cover.image_url : null };
+  }));
 
-  const recentInquiries = db.prepare(`
+  const recentInquiries = await db.prepare(`
     SELECT i.*, fp.full_name as farmer_name, cl.crop_name
     FROM inquiries i
     JOIN farmer_profiles fp ON fp.id = i.farmer_id
@@ -109,8 +125,8 @@ function dashboard(req, res) {
     WHERE i.buyer_id = ? ORDER BY i.created_at DESC LIMIT 5
   `).all(profile.id);
 
-  const activeRequirementsList = db.prepare(`SELECT * FROM buyer_requirements WHERE buyer_id = ? ORDER BY created_at DESC LIMIT 5`).all(profile.id);
-  const notifications = db.prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 10`).all(req.user.id);
+  const activeRequirementsList = await db.prepare(`SELECT * FROM buyer_requirements WHERE buyer_id = ? ORDER BY created_at DESC LIMIT 5`).all(profile.id);
+  const notifications = await db.prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 10`).all(req.user.id);
 
   res.json({
     stats: {
@@ -129,11 +145,11 @@ function dashboard(req, res) {
   });
 }
 
-function getSavedListings(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function getSavedListings(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
 
-  const rows = db.prepare(`
+  const rows = await db.prepare(`
     SELECT cl.*, fp.full_name as farmer_name, fp.verification_status as farmer_verification
     FROM saved_listings sl
     JOIN crop_listings cl ON cl.id = sl.listing_id
@@ -141,23 +157,23 @@ function getSavedListings(req, res) {
     WHERE sl.buyer_id = ? ORDER BY sl.created_at DESC
   `).all(profile.id);
 
-  const withImages = rows.map((r) => {
-    const cover = db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(r.id);
-    return { ...r, cover_image: cover ? cover.image_url : null };
-  });
+  const withImages = await Promise.all(rows.map(async (listing) => {
+    const cover = await db.prepare('SELECT image_url FROM crop_images WHERE listing_id = ? ORDER BY sort_order ASC LIMIT 1').get(listing.id);
+    return { ...listing, cover_image: cover ? cover.image_url : null };
+  }));
 
   res.json({ savedListings: withImages });
 }
 
-function requestVerification(req, res) {
-  const profile = db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+async function requestVerification(req, res) {
+  const profile = await db.prepare('SELECT * FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
   if (!profile) return res.status(404).json({ error: 'Buyer profile not found.' });
   if (profile.verification_status === 'VERIFIED') return res.status(400).json({ error: 'You are already verified.' });
-  db.prepare("UPDATE buyer_profiles SET verification_status = 'PENDING_VERIFICATION' WHERE id = ?").run(profile.id);
+  await db.prepare("UPDATE buyer_profiles SET verification_status = 'PENDING_VERIFICATION' WHERE id = ?").run(profile.id);
   res.json({ success: true });
 }
 
-module.exports = {
+module.exports = wrapAsyncHandlers({
   getOwnProfile, updateOwnProfile, dashboard,
   getSavedListings, getBuyerMatches, requestVerification,
-};
+});

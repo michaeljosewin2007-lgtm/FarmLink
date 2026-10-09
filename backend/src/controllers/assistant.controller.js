@@ -3,22 +3,23 @@ const {
   ASSISTANT_LANGUAGES, isConfigured, buildSystemPrompt, buildTransactionContext, callGemini, friendlyError,
 } = require('../services/assistant.service');
 const { errorHttpStatus } = require('../services/gemini.service');
+const { wrapAsyncHandlers } = require('../utils/asyncHandler');
 
 function getAssistantConfig(req, res) {
   res.json({ configured: isConfigured(), languages: ASSISTANT_LANGUAGES });
 }
 
-function getMyLanguage(req, res) {
-  const user = db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
+async function getMyLanguage(req, res) {
+  const user = await db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
   res.json({ assistant_lang: user?.assistant_lang || 'en' });
 }
 
-function setMyLanguage(req, res) {
+async function setMyLanguage(req, res) {
   const { lang } = req.body;
   if (!ASSISTANT_LANGUAGES.some((l) => l.code === lang)) {
     return res.status(400).json({ error: 'Unsupported language.' });
   }
-  db.prepare("UPDATE users SET assistant_lang = ?, updated_at = datetime('now') WHERE id = ?").run(lang, req.user.id);
+  await db.prepare("UPDATE users SET assistant_lang = ?, updated_at = datetime('now') WHERE id = ?").run(lang, req.user.id);
   res.json({ assistant_lang: lang });
 }
 
@@ -48,7 +49,7 @@ async function chat(req, res) {
   // Load user's stored language preference (Phase 14) — request language overrides per-call
   let langCode = language;
   if (!langCode || !ASSISTANT_LANGUAGES.some((l) => l.code === langCode)) {
-    const user = db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
+    const user = await db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
     langCode = user?.assistant_lang || 'en';
   }
 
@@ -59,7 +60,7 @@ async function chat(req, res) {
     if (!Number.isSafeInteger(id) || id <= 0) {
       return res.status(400).json({ error: 'Invalid transaction ID.' });
     }
-    const transaction = db.prepare(`
+    const transaction = await db.prepare(`
       SELECT t.id, t.status, t.crop_name, t.quantity, t.unit, t.quality_grade,
              t.agreed_price, t.price_unit, t.total_amount, t.payment_status,
              t.payment_method, t.payment_reference, t.payment_amount,
@@ -110,4 +111,4 @@ async function chat(req, res) {
   }
 }
 
-module.exports = { getAssistantConfig, getMyLanguage, setMyLanguage, chat };
+module.exports = wrapAsyncHandlers({ getAssistantConfig, getMyLanguage, setMyLanguage, chat });

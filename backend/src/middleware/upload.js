@@ -1,12 +1,13 @@
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { getStorageConfig } = require('../services/objectStorage.service');
 
 function makeUploader(subfolder) {
   const dest = path.join(__dirname, '..', '..', 'uploads', subfolder);
   if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
 
-  const storage = multer.diskStorage({
+  const storage = getStorageConfig() ? multer.memoryStorage() : multer.diskStorage({
     destination: (req, file, cb) => cb(null, dest),
     filename: (req, file, cb) => {
       const ext = path.extname(file.originalname).toLowerCase();

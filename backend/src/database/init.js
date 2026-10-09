@@ -244,6 +244,20 @@ function init() {
     { table: 'messages', column: 'original_filename', type: 'TEXT' },
     { table: 'messages', column: 'attachment_mime_type', type: 'TEXT' },
     { table: 'messages', column: 'attachment_size', type: 'INTEGER' },
+    { table: 'messages', column: 'attachment_storage_key', type: 'TEXT' },
+    { table: 'messages', column: 'attachment_storage_provider', type: "TEXT NOT NULL DEFAULT 'local'" },
+    { table: 'crop_images', column: 'storage_key', type: 'TEXT' },
+    { table: 'crop_images', column: 'storage_provider', type: "TEXT NOT NULL DEFAULT 'local'" },
+    { table: 'crop_images', column: 'mime_type', type: 'TEXT' },
+    { table: 'crop_images', column: 'size_bytes', type: 'INTEGER' },
+    { table: 'farmer_profiles', column: 'profile_photo_storage_key', type: 'TEXT' },
+    { table: 'farmer_profiles', column: 'profile_photo_storage_provider', type: "TEXT NOT NULL DEFAULT 'local'" },
+    { table: 'farmer_profiles', column: 'profile_photo_mime_type', type: 'TEXT' },
+    { table: 'farmer_profiles', column: 'profile_photo_size', type: 'INTEGER' },
+    { table: 'buyer_profiles', column: 'profile_photo_storage_key', type: 'TEXT' },
+    { table: 'buyer_profiles', column: 'profile_photo_storage_provider', type: "TEXT NOT NULL DEFAULT 'local'" },
+    { table: 'buyer_profiles', column: 'profile_photo_mime_type', type: 'TEXT' },
+    { table: 'buyer_profiles', column: 'profile_photo_size', type: 'INTEGER' },
   ];
 
   for (const { table, column, type } of safeAddColumns) {
@@ -316,7 +330,7 @@ function init() {
   CREATE INDEX IF NOT EXISTS idx_support_cases_status ON support_cases(status);
   `);
 
-  console.log('Database schema initialized at', require('path').join(__dirname, '..', '..', 'farmlink.db'));
+  console.log('Database schema initialized at', db.databasePath || 'PostgreSQL');
 }
 
 if (require.main === module) {

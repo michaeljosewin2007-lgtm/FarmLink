@@ -1,5 +1,5 @@
 // FINAL LAUNCH regression suite — payment, transport, transaction, support, assistant (Phases 1-26)
-const BASE = 'http://localhost:4000/api';
+const BASE = process.env.TEST_API_BASE || 'http://localhost:4000/api';
 let pass = 0, fail = 0;
 
 function check(name, cond, extra = '') {

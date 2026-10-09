@@ -1,10 +1,11 @@
 const db = require('../database/db');
 const { isNonEmptyString } = require('../utils/validators');
+const { wrapAsyncHandlers } = require('../utils/asyncHandler');
 
 const CATEGORIES = ['PAYMENT', 'TRANSPORT', 'PICKUP', 'DELIVERY', 'QUALITY', 'QUANTITY', 'COMMUNICATION', 'ACCOUNT', 'TECHNICAL', 'OTHER'];
 
 // POST /api/support/cases { category, description, transaction_id?, payment_reference? }
-function createCase(req, res) {
+async function createCase(req, res) {
   const { category, description, transaction_id, payment_reference } = req.body;
 
   if (!CATEGORIES.includes(category)) {
@@ -18,7 +19,7 @@ function createCase(req, res) {
   let txnId = null;
   let paymentReferenceForCase = payment_reference || null;
   if (transaction_id) {
-    const txn = db.prepare(`
+    const txn = await db.prepare(`
       SELECT t.id, t.status, t.payment_reference,
              fp.user_id as farmer_user_id, bp.user_id as buyer_user_id
       FROM transactions t
@@ -35,17 +36,17 @@ function createCase(req, res) {
     paymentReferenceForCase = txn.payment_reference || null;
   }
 
-  const info = db.prepare(`
+  const info = await db.prepare(`
     INSERT INTO support_cases (user_id, user_role, transaction_id, category, description, transaction_state, payment_reference)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(req.user.id, req.user.role, txnId, category, description.trim(), transactionState, paymentReferenceForCase);
 
-  const created = db.prepare('SELECT * FROM support_cases WHERE id = ?').get(info.lastInsertRowid);
+  const created = await db.prepare('SELECT * FROM support_cases WHERE id = ?').get(info.lastInsertRowid);
   res.status(201).json({ case: created });
 }
 
-function myCases(req, res) {
-  const cases = db.prepare(`
+async function myCases(req, res) {
+  const cases = await db.prepare(`
     SELECT sc.*, t.crop_name, t.status as txn_status
     FROM support_cases sc
     LEFT JOIN transactions t ON t.id = sc.transaction_id
@@ -55,7 +56,7 @@ function myCases(req, res) {
   res.json({ cases });
 }
 
-function listAllCases(req, res) {
+async function listAllCases(req, res) {
   const { status } = req.query;
   let sql = `
     SELECT sc.*, u.email as reporter_email, t.crop_name
@@ -69,18 +70,18 @@ function listAllCases(req, res) {
     params.push(status);
   }
   sql += ' ORDER BY sc.created_at DESC LIMIT 100';
-  res.json({ cases: db.prepare(sql).all(...params) });
+  res.json({ cases: await db.prepare(sql).all(...params) });
 }
 
-function updateCaseStatus(req, res) {
+async function updateCaseStatus(req, res) {
   const { status } = req.body;
   if (!['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'].includes(status)) {
     return res.status(400).json({ error: 'Invalid support case status.' });
   }
-  const existing = db.prepare('SELECT * FROM support_cases WHERE id = ?').get(req.params.id);
+  const existing = await db.prepare('SELECT * FROM support_cases WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Support case not found.' });
-  db.prepare("UPDATE support_cases SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, req.params.id);
+  await db.prepare("UPDATE support_cases SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, req.params.id);
   res.json({ success: true });
 }
 
-module.exports = { CATEGORIES, createCase, myCases, listAllCases, updateCaseStatus };
+module.exports = { CATEGORIES, ...wrapAsyncHandlers({ createCase, myCases, listAllCases, updateCaseStatus }) };

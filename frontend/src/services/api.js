@@ -1,6 +1,7 @@
 import axios from 'axios';
 
-const api = axios.create({ baseURL: '/api' });
+const apiOrigin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+const api = axios.create({ baseURL: apiOrigin ? `${apiOrigin}/api` : '/api' });
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('farmlink_token');

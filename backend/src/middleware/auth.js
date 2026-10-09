@@ -1,36 +1,39 @@
 const { verifyToken } = require('../utils/jwt');
 const db = require('../database/db');
+const { asyncHandler } = require('../utils/asyncHandler');
 
-function authRequired(req, res, next) {
+async function authRequired(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
+  let payload;
   try {
-    const payload = verifyToken(token);
-    const user = db.prepare('SELECT id, email, role, is_active, is_suspended FROM users WHERE id = ?').get(payload.userId);
-    if (!user) return res.status(401).json({ error: 'Invalid session. Please log in again.' });
-    if (user.is_suspended) return res.status(403).json({ error: 'Your account has been suspended.' });
-    req.user = user;
-    next();
+    payload = verifyToken(token);
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
   }
+  const user = await db.prepare('SELECT id, email, role, is_active, is_suspended FROM users WHERE id = ?').get(payload.userId);
+  if (!user) return res.status(401).json({ error: 'Invalid session. Please log in again.' });
+  if (user.is_suspended) return res.status(403).json({ error: 'Your account has been suspended.' });
+  req.user = user;
+  return next();
 }
 
-function optionalAuth(req, res, next) {
+async function optionalAuth(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return next();
+  let payload;
   try {
-    const payload = verifyToken(token);
-    const user = db.prepare('SELECT id, email, role, is_active, is_suspended FROM users WHERE id = ?').get(payload.userId);
-    if (user && !user.is_suspended) req.user = user;
+    payload = verifyToken(token);
   } catch (err) {
-    // ignore invalid token for optional auth
+    return next();
   }
-  next();
+  const user = await db.prepare('SELECT id, email, role, is_active, is_suspended FROM users WHERE id = ?').get(payload.userId);
+  if (user && !user.is_suspended) req.user = user;
+  return next();
 }
 
 function requireRole(...roles) {
@@ -43,4 +46,8 @@ function requireRole(...roles) {
   };
 }
 
-module.exports = { authRequired, optionalAuth, requireRole };
+module.exports = {
+  authRequired: asyncHandler(authRequired),
+  optionalAuth: asyncHandler(optionalAuth),
+  requireRole,
+};

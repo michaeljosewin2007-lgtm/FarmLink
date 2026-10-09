@@ -1,6 +1,6 @@
 // FarmLink negotiation/transaction state-machine regression tests
 // Run with backend on :4000. Uses demo accounts, cleans up after itself.
-const BASE = 'http://localhost:4000/api';
+const BASE = process.env.TEST_API_BASE || 'http://localhost:4000/api';
 let pass = 0, fail = 0, cleanupIds = { inquiries: [], users: [] };
 
 function check(name, cond, extra = '') {
@@ -131,6 +131,17 @@ async function login(email) {
   check('TEST 2b: buyer sees deal agreed via transaction', !!acceptDirect.data.transaction);
   cleanupIds.inquiries.push(null); // keep txn inquiries out of cleanup (they have FK SET NULL)
 
+  // ---- Concurrent accept must create exactly one accepted response ----
+  const inq4 = await api('POST', '/inquiries', { token: buyerTok, body: { listing_id: listing.id, message: 'Concurrent acceptance regression inquiry' } });
+  const inq4Id = inq4.data.inquiry.id;
+  const offer4 = await api('POST', `/offers/inquiry/${inq4Id}`, { token: buyerTok, body: { quantity: 2, offered_price: 2550 } });
+  const concurrentAccepts = await Promise.all([
+    api('POST', `/offers/${offer4.data.offer.id}/accept`, { token: farmerTok }),
+    api('POST', `/offers/${offer4.data.offer.id}/accept`, { token: farmerTok }),
+  ]);
+  const concurrentStatuses = concurrentAccepts.map((response) => response.status).sort();
+  check('TEST concurrency: only one simultaneous acceptance succeeds', concurrentStatuses[0] === 200 && concurrentStatuses[1] === 400);
+
   // Cleanup test data
   const db = require('./src/database/db');
   for (const id of [inqId, inq2Id]) {
@@ -146,6 +157,11 @@ async function login(email) {
   db.prepare('DELETE FROM messages WHERE inquiry_id = ?').run(inq3Id);
   db.prepare('DELETE FROM notifications WHERE link = ?').run(`/inquiries/${inq3Id}`);
   db.prepare('DELETE FROM inquiries WHERE id = ?').run(inq3Id);
+  db.prepare('UPDATE transactions SET inquiry_id = NULL WHERE inquiry_id = ?').run(inq4Id);
+  db.prepare('DELETE FROM offers WHERE inquiry_id = ?').run(inq4Id);
+  db.prepare('DELETE FROM messages WHERE inquiry_id = ?').run(inq4Id);
+  db.prepare('DELETE FROM notifications WHERE link = ?').run(`/inquiries/${inq4Id}`);
+  db.prepare('DELETE FROM inquiries WHERE id = ?').run(inq4Id);
   console.log('\n(test data cleaned)');
 
   console.log(`\n=== RESULTS: ${pass} passed, ${fail} failed ===`);

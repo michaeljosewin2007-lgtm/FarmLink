@@ -1,6 +1,7 @@
 const db = require('../database/db');
 const { createNotification } = require('../utils/notify');
 const { isNonEmptyString } = require('../utils/validators');
+const { wrapAsyncHandlers } = require('../utils/asyncHandler');
 
 // ---------------------------------------------------------------------------
 // FINAL LAUNCH TRANSACTION STATE MACHINE
@@ -20,8 +21,8 @@ const TRANSPORT_ORDER = { PICKUP_PENDING: 0, TRANSPORT_ARRANGED: 1, IN_TRANSIT: 
 const PAYMENT_ORDER = { NOT_STARTED: 0, PAYMENT_CLAIMED: 1, PAYMENT_CONFIRMED: 2 };
 const PAYMENT_METHODS = ['UPI', 'BANK_TRANSFER', 'CASH', 'CHEQUE', 'OTHER'];
 
-function getTransactionForUser(req, res) {
-  const transaction = db.prepare(`
+async function getTransactionForUser(req, res) {
+  const transaction = await db.prepare(`
     SELECT t.*, fp.user_id as farmer_user_id, fp.full_name as farmer_name, fp.farm_name, fp.phone as farmer_phone,
            bp.user_id as buyer_user_id, bp.full_name as buyer_name, bp.business_name, bp.phone as buyer_phone
     FROM transactions t
@@ -42,12 +43,12 @@ function getTransactionForUser(req, res) {
   return transaction;
 }
 
-function listMyTransactions(req, res) {
+async function listMyTransactions(req, res) {
   let transactions = [];
   if (req.user.role === 'FARMER') {
-    const farmer = db.prepare('SELECT id FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
+    const farmer = await db.prepare('SELECT id FROM farmer_profiles WHERE user_id = ?').get(req.user.id);
     if (!farmer) return res.status(404).json({ error: 'Farmer profile not found.' });
-    transactions = db.prepare(`
+    transactions = await db.prepare(`
       SELECT t.*, bp.full_name as buyer_name, bp.business_name, bp.phone as buyer_phone
       FROM transactions t
       JOIN buyer_profiles bp ON bp.id = t.buyer_id
@@ -55,9 +56,9 @@ function listMyTransactions(req, res) {
       ORDER BY t.created_at DESC
     `).all(farmer.id);
   } else if (req.user.role === 'BUYER') {
-    const buyer = db.prepare('SELECT id FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
+    const buyer = await db.prepare('SELECT id FROM buyer_profiles WHERE user_id = ?').get(req.user.id);
     if (!buyer) return res.status(404).json({ error: 'Buyer profile not found.' });
-    transactions = db.prepare(`
+    transactions = await db.prepare(`
       SELECT t.*, fp.full_name as farmer_name, fp.farm_name, fp.phone as farmer_phone
       FROM transactions t
       JOIN farmer_profiles fp ON fp.id = t.farmer_id
@@ -65,7 +66,7 @@ function listMyTransactions(req, res) {
       ORDER BY t.created_at DESC
     `).all(buyer.id);
   } else if (req.user.role === 'ADMIN') {
-    transactions = db.prepare(`
+    transactions = await db.prepare(`
       SELECT t.*, fp.full_name as farmer_name, bp.full_name as buyer_name
       FROM transactions t
       JOIN farmer_profiles fp ON fp.id = t.farmer_id
@@ -76,11 +77,11 @@ function listMyTransactions(req, res) {
   res.json({ transactions });
 }
 
-function getTransactionDetail(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function getTransactionDetail(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
-  const review = db.prepare('SELECT * FROM reviews WHERE (transaction_id = ? OR inquiry_id = ?) AND reviewer_user_id = ?')
+  const review = await db.prepare('SELECT * FROM reviews WHERE (transaction_id = ? OR inquiry_id = ?) AND reviewer_user_id = ?')
     .get(transaction.id, transaction.inquiry_id, req.user.id);
 
   // Trade Agreement derived object (Phase 2) — mobile-readable
@@ -109,17 +110,17 @@ function getTransactionDetail(req, res) {
   res.json({ transaction, tradeAgreement, userRole: transaction.userRole, myReview: review || null });
 }
 
-function notifyOtherParty(transaction, actorUserId, type, title, body) {
+async function notifyOtherParty(transaction, actorUserId, type, title, body) {
   const target = actorUserId === transaction.farmer_user_id ? transaction.buyer_user_id : transaction.farmer_user_id;
   const link = transaction.inquiry_id ? `/inquiries/${transaction.inquiry_id}` : null;
-  createNotification(target, type, title, body, link);
+  await createNotification(target, type, title, body, link);
 }
 
 // ---------------------------------------------------------------------------
 // PAYMENT WORKFLOW (Phase 3)
 // ---------------------------------------------------------------------------
-function submitPaymentClaim(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function submitPaymentClaim(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   // Buyer-only action (Phase 3/6). Farmer or outsider can never claim payment.
@@ -148,7 +149,7 @@ function submitPaymentClaim(req, res) {
     return res.status(400).json({ error: 'Please enter the paid amount.' });
   }
 
-  db.prepare(`
+  await db.prepare(`
     UPDATE transactions SET
       payment_status = 'PAYMENT_CLAIMED',
       payment_method = ?, payment_reference = ?, payment_amount = ?,
@@ -156,18 +157,18 @@ function submitPaymentClaim(req, res) {
     WHERE id = ?
   `).run(payment_method, payment_reference.trim(), amount, transaction.id);
 
-  notifyOtherParty(
+  await notifyOtherParty(
     transaction, req.user.id, 'PAYMENT_CLAIMED',
     'Payment information submitted',
     `${transaction.buyer_name} submitted a payment reference for ${transaction.crop_name} (₹${amount.toLocaleString('en-IN')}). Verify it in your bank/UPI record, then confirm Payment Received.`
   );
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({ transaction: updated });
 }
 
-function confirmPaymentReceived(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function confirmPaymentReceived(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   // Farmer is the receiving party — buyer can never confirm their own payment (Phase 3).
@@ -185,12 +186,12 @@ function confirmPaymentReceived(req, res) {
     const amountOk = Math.abs(Number(transaction.payment_amount) - Number(transaction.total_amount)) < 0.01;
     if (!amountOk) {
       // Allow confirm but flag mismatch — the farmer saw the amount and accepted it.
-      db.prepare("UPDATE transactions SET notes = COALESCE(notes, '') || ? WHERE id = ?")
+      await db.prepare("UPDATE transactions SET notes = COALESCE(notes, '') || ? WHERE id = ?")
         .run(` [Payment amount ₹${transaction.payment_amount} differs from agreed ₹${transaction.total_amount} — confirmed by farmer]`, transaction.id);
     }
   }
 
-  db.prepare(`
+  await db.prepare(`
     UPDATE transactions SET
       payment_status = 'PAYMENT_CONFIRMED',
       payment_confirmed_at = datetime('now'), payment_confirmed_by = ?,
@@ -198,21 +199,21 @@ function confirmPaymentReceived(req, res) {
     WHERE id = ?
   `).run(req.user.id, transaction.id);
 
-  notifyOtherParty(
+  await notifyOtherParty(
     transaction, req.user.id, 'PAYMENT_CONFIRMED',
     'Payment confirmed by farmer',
     `${transaction.farmer_name} confirmed receiving the payment for ${transaction.crop_name}. Transport can now be arranged.`
   );
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({ transaction: updated });
 }
 
 // ---------------------------------------------------------------------------
 // TRANSPORT (Phases 4/5)
 // ---------------------------------------------------------------------------
-function updateTransportDetails(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function updateTransportDetails(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   if (transaction.status === 'COMPLETED' || transaction.status === 'CANCELLED') {
@@ -246,18 +247,18 @@ function updateTransportDetails(req, res) {
   }
   updates.push("updated_at = datetime('now')");
   values.push(transaction.id);
-  db.prepare(`UPDATE transactions SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+  await db.prepare(`UPDATE transactions SET ${updates.join(', ')} WHERE id = ?`).run(...values);
 
-  notifyOtherParty(transaction, req.user.id, 'TRANSPORT_UPDATE', 'Transport arranged',
+  await notifyOtherParty(transaction, req.user.id, 'TRANSPORT_UPDATE', 'Transport arranged',
     `${role === 'FARMER' ? transaction.farmer_name : transaction.buyer_name} arranged transport for ${transaction.crop_name}. Check the pickup details.`);
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({ transaction: updated });
 }
 
 // Farmer confirms goods handed over -> IN_TRANSIT
-function confirmHandover(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function confirmHandover(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   if (transaction.userRole !== 'FARMER') {
@@ -276,23 +277,23 @@ function confirmHandover(req, res) {
     return res.status(400).json({ error: 'Handover is already confirmed.' });
   }
 
-  db.prepare(`
+  await db.prepare(`
     UPDATE transactions SET
       status = 'IN_TRANSIT', transport_status = 'IN_TRANSIT',
       handover_confirmed_at = datetime('now'), updated_at = datetime('now')
     WHERE id = ?
   `).run(transaction.id);
 
-  notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Goods handed over',
+  await notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Goods handed over',
     `${transaction.farmer_name} handed over ${transaction.crop_name} for transport. It is now in transit.`);
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({ transaction: updated });
 }
 
 // Buyer confirms delivery/receipt -> DELIVERED
-function confirmDelivery(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function confirmDelivery(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   if (transaction.userRole !== 'BUYER') {
@@ -302,23 +303,23 @@ function confirmDelivery(req, res) {
     return res.status(400).json({ error: transaction.status === 'DELIVERED' ? 'Delivery is already confirmed.' : `Goods must be in transit first (currently ${transaction.status}).` });
   }
 
-  db.prepare(`
+  await db.prepare(`
     UPDATE transactions SET
       status = 'DELIVERED', transport_status = 'DELIVERED',
       delivery_confirmed_at = datetime('now'), updated_at = datetime('now')
     WHERE id = ?
   `).run(transaction.id);
 
-  notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Delivery confirmed',
+  await notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Delivery confirmed',
     `${transaction.buyer_name} confirmed receiving ${transaction.crop_name}. Complete the trade when satisfied.`);
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({ transaction: updated });
 }
 
 // Two-party completion: allowed from DELIVERED. Sets transport COMPLETED on both confirmations.
-function completeTransaction(req, res) {
-  const transaction = getTransactionForUser(req, res);
+async function completeTransaction(req, res) {
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   if (transaction.status === 'COMPLETED') return res.status(400).json({ error: 'Transaction is already completed.' });
@@ -337,24 +338,24 @@ function completeTransaction(req, res) {
   const bothConfirmed = newNotes.includes('[COMPLETION_FARMER]') && newNotes.includes('[COMPLETION_BUYER]');
 
   if (bothConfirmed) {
-    db.prepare(`
+    await db.prepare(`
       UPDATE transactions SET
         notes = ?, status = 'COMPLETED', transport_status = 'COMPLETED',
         updated_at = datetime('now')
       WHERE id = ?
     `).run(newNotes, transaction.id);
     if (transaction.inquiry_id) {
-      db.prepare("UPDATE inquiries SET status = 'COMPLETED', updated_at = datetime('now') WHERE id = ?").run(transaction.inquiry_id);
+      await db.prepare("UPDATE inquiries SET status = 'COMPLETED', updated_at = datetime('now') WHERE id = ?").run(transaction.inquiry_id);
     }
-    notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Trade completed',
+    await notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Trade completed',
       `Trade for ${transaction.crop_name} is complete. You can now leave a review.`);
   } else {
-    db.prepare("UPDATE transactions SET notes = ?, updated_at = datetime('now') WHERE id = ?").run(newNotes, transaction.id);
-    notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Completion confirmation received',
+    await db.prepare("UPDATE transactions SET notes = ?, updated_at = datetime('now') WHERE id = ?").run(newNotes, transaction.id);
+    await notifyOtherParty(transaction, req.user.id, 'TRANSACTION_UPDATE', 'Completion confirmation received',
       `${req.user.role === 'FARMER' ? transaction.farmer_name : transaction.buyer_name} confirmed completion of the ${transaction.crop_name} trade. Please confirm too.`);
   }
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
+  const updated = await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id);
   res.json({
     transaction: updated,
     completed: bothConfirmed,
@@ -366,9 +367,9 @@ function completeTransaction(req, res) {
 
 // Generic transport/status update retained for backwards compatibility with
 // the old UI paths (transport_status progression), now payment-gated.
-function updateTransactionStatus(req, res) {
+async function updateTransactionStatus(req, res) {
   const { status, transport_status, payment_status, notes } = req.body;
-  const transaction = getTransactionForUser(req, res);
+  const transaction = await getTransactionForUser(req, res);
   if (!transaction) return;
 
   // Payment status changes must go through the dedicated payment endpoints (Phase 3)
@@ -382,8 +383,8 @@ function updateTransactionStatus(req, res) {
     return res.status(400).json({ error: 'Transport status is managed via Arrange Transport (transport details) and handover/delivery confirmations.' });
   }
   if (notes !== undefined) {
-    db.prepare("UPDATE transactions SET notes = ?, updated_at = datetime('now') WHERE id = ?").run(notes, transaction.id);
-    return res.json({ transaction: db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id) });
+    await db.prepare("UPDATE transactions SET notes = ?, updated_at = datetime('now') WHERE id = ?").run(notes, transaction.id);
+    return res.json({ transaction: await db.prepare('SELECT * FROM transactions WHERE id = ?').get(transaction.id) });
   }
   return res.status(400).json({ error: 'No valid changes provided.' });
 }
@@ -391,7 +392,7 @@ function updateTransactionStatus(req, res) {
 /**
  * Gets real completed trades for public farmer or buyer profiles (non-sensitive fields only)
  */
-function getRecentTradesForUser(userId) {
+async function getRecentTradesForUser(userId) {
   return db.prepare(`
     SELECT t.id, t.crop_name, t.quantity, t.unit, t.agreed_price, t.price_unit, t.pickup_location, t.delivery_location, t.status, t.created_at
     FROM transactions t
@@ -404,6 +405,9 @@ function getRecentTradesForUser(userId) {
 }
 
 module.exports = {
-  listMyTransactions, getTransactionDetail, updateTransactionStatus, getRecentTradesForUser,
-  submitPaymentClaim, confirmPaymentReceived, updateTransportDetails, confirmHandover, confirmDelivery, completeTransaction,
+  ...wrapAsyncHandlers({
+    listMyTransactions, getTransactionDetail, updateTransactionStatus,
+    submitPaymentClaim, confirmPaymentReceived, updateTransportDetails, confirmHandover, confirmDelivery, completeTransaction,
+  }),
+  getRecentTradesForUser,
 };
