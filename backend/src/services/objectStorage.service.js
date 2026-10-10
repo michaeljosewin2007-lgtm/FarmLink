@@ -59,7 +59,7 @@ async function storageRequest(action, bucket, key, options = {}) {
     }));
     const error = new Error('Cloud object storage rejected the request.');
     error.code = response.status === 404 ? 'STORAGE_OBJECT_NOT_FOUND' : 'STORAGE_PROVIDER_ERROR';
-    error.status = response.status;
+    error.status = 502;
     throw error;
   }
   return { response, config };
