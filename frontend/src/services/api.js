@@ -38,7 +38,7 @@ export const getSavedListings = () => api.get('/buyers/saved');
 export const requestBuyerVerification = () => api.post('/buyers/me/request-verification');
 
 // --- Listings ---
-export const searchListings = (params) => api.get('/listings/search', { params });
+export const searchListings = (params) => api.get('/listings', { params });
 export const getMyListings = () => api.get('/listings/mine');
 export const getListingDetail = (id) => api.get(`/listings/${id}`);
 export const createListing = (formData) => api.post('/listings', formData, { headers: { 'Content-Type': 'multipart/form-data' } });

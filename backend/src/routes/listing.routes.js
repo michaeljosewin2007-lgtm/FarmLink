@@ -5,6 +5,7 @@ const { authRequired, optionalAuth, requireRole } = require('../middleware/auth'
 const { makeUploader } = require('../middleware/upload');
 const uploadCrop = makeUploader('crops');
 
+router.get('/', ctrl.searchMarketplace);
 router.get('/search', ctrl.searchMarketplace);
 router.get('/mine', authRequired, requireRole('FARMER'), ctrl.myListings);
 router.post('/', authRequired, requireRole('FARMER'), uploadCrop.array('images', 6), ctrl.createListing);

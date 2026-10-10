@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react';
 import { fetchMe, loginUser, registerUser } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -23,22 +23,22 @@ export function AuthProvider({ children }) {
 
   useEffect(() => { loadMe(); }, [loadMe]);
 
-  async function login(email, password) {
+  const login = useCallback(async (email, password) => {
     const res = await loginUser({ email, password });
     localStorage.setItem('farmlink_token', res.data.token);
     setUser(res.data.user);
     return res.data.user;
-  }
+  }, []);
 
-  async function register(data) {
+  const register = useCallback(async (data) => {
     const res = await registerUser(data);
     localStorage.setItem('farmlink_token', res.data.token);
     setUser(res.data.user);
     return res.data.user;
-  }
+  }, []);
 
   // Store a JWT issued by the backend (used by Google OAuth flow and email/password login)
-  function setSession(token, userData) {
+  const setSession = useCallback((token, userData) => {
     localStorage.setItem('farmlink_token', token);
     if (userData) {
       setUser(userData);
@@ -47,15 +47,20 @@ export function AuthProvider({ children }) {
     return loadMe().then(() => {
       // loadMe updates state internally
     });
-  }
+  }, [loadMe]);
 
-  function logout() {
+  const logout = useCallback(() => {
     localStorage.removeItem('farmlink_token');
     setUser(null);
-  }
+  }, []);
+
+  const contextValue = useMemo(
+    () => ({ user, setUser, loading, login, register, setSession, logout, refresh: loadMe }),
+    [user, loading, login, register, setSession, logout, loadMe],
+  );
 
   return (
-    <AuthContext.Provider value={{ user, setUser, loading, login, register, setSession, logout, refresh: loadMe }}>
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

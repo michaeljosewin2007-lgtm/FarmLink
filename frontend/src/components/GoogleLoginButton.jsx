@@ -2,26 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getGoogleConfig, googleVerify } from '../services/api';
 import { useAuth } from '../hooks/useAuth.jsx';
-
-function loadGoogleScript() {
-  return new Promise((resolve, reject) => {
-    if (window.google?.accounts?.id) return resolve();
-    const existing = document.getElementById('google-gis-script');
-    if (existing) {
-      existing.addEventListener('load', () => resolve());
-      existing.addEventListener('error', () => reject(new Error('Failed to load Google script')));
-      return;
-    }
-    const s = document.createElement('script');
-    s.src = 'https://accounts.google.com/gsi/client';
-    s.id = 'google-gis-script';
-    s.async = true;
-    s.defer = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Failed to load Google script'));
-    document.head.appendChild(s);
-  });
-}
+import { initializeGoogleIdentity } from '../services/googleIdentity';
 
 function dashboardPathFor(role) {
   if (role === 'FARMER') return '/farmer/dashboard';
@@ -38,34 +19,37 @@ export default function GoogleLoginButton({ onNeedsOnboarding }) {
 
   useEffect(() => {
     let cancelled = false;
+    let unregisterCredentialHandler;
     getGoogleConfig()
       .then(async (res) => {
+        if (cancelled) return;
         const clientId = res.data.clientId;
         if (!clientId || !res.data.configured) {
           if (!cancelled) setAvailable(false);
           return;
         }
-        await loadGoogleScript();
-        if (cancelled) return;
-        window.google.accounts.id.initialize({
-          client_id: clientId,
-          callback: async (response) => {
-            setError('');
-            try {
-              const verifyRes = await googleVerify(response.credential);
-              const data = verifyRes.data;
-              if (data.needsOnboarding) {
-                if (onNeedsOnboarding) onNeedsOnboarding(data);
-                return;
-              }
-              await setSession(data.token, data.user);
-              navigate(dashboardPathFor(data.user.role));
-            } catch (err) {
-              setError(err?.response?.data?.error || 'Google sign-in failed. Please try again.');
+        const cleanup = await initializeGoogleIdentity(clientId, async (response) => {
+          setError('');
+          try {
+            const verifyRes = await googleVerify(response.credential);
+            const data = verifyRes.data;
+            if (data.needsOnboarding) {
+              if (onNeedsOnboarding) onNeedsOnboarding(data);
+              return;
             }
-          },
-        });
+            await setSession(data.token, data.user);
+            navigate(dashboardPathFor(data.user.role));
+          } catch (err) {
+            setError(err?.response?.data?.error || 'Google sign-in failed. Please try again.');
+          }
+        }, () => !cancelled);
+        if (cancelled) {
+          cleanup();
+          return;
+        }
+        unregisterCredentialHandler = cleanup;
         if (divRef.current) {
+          divRef.current.replaceChildren();
           window.google.accounts.id.renderButton(divRef.current, {
             theme: 'outline',
             size: 'large',
@@ -77,7 +61,11 @@ export default function GoogleLoginButton({ onNeedsOnboarding }) {
         setAvailable(true);
       })
       .catch(() => { if (!cancelled) setAvailable(false); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      unregisterCredentialHandler?.();
+      divRef.current?.replaceChildren();
+    };
   }, [setSession, navigate, onNeedsOnboarding]);
 
   if (available === false) return null;

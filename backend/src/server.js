@@ -1,4 +1,7 @@
 const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const fs = require('fs');
 require('dotenv').config({ path: path.resolve(__dirname, '..', '.env'), override: false });
 const express = require('express');
 const cors = require('cors');
@@ -16,6 +19,22 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
 const isProduction = process.env.NODE_ENV === 'production';
+const databasePath = db.isPostgres ? null : path.resolve(db.databasePath);
+const normalizedDatabasePath = databasePath && process.platform === 'win32'
+  ? databasePath.toLowerCase()
+  : databasePath;
+const normalizedTempRoot = path.resolve(os.tmpdir()).toLowerCase();
+const databaseIsStandaloneFile = databasePath
+  && fs.lstatSync(databasePath).isFile()
+  && fs.statSync(databasePath).nlink === 1;
+const isRegressionTestMode = process.env.NODE_ENV === 'test'
+  && !db.isPostgres
+  && databaseIsStandaloneFile
+  && normalizedDatabasePath.startsWith(`${normalizedTempRoot}${path.sep}`)
+  && /^farmlink-regression-[a-z0-9-]{8,}\.db$/i.test(path.basename(databasePath));
+const regressionDatabaseId = isRegressionTestMode
+  ? crypto.createHash('sha256').update(normalizedDatabasePath).digest('hex')
+  : undefined;
 const allowedOrigins = (process.env.FRONTEND_URL || '')
   .split(',')
   .map((origin) => origin.trim())
@@ -79,7 +98,7 @@ app.get('/', (req, res) => {
     healthCheck: '/api/health',
     documentation: {
       auth: '/api/auth',
-      listings: '/api/listings/search',
+      listings: '/api/listings',
       requirements: '/api/requirements',
       farmers: '/api/farmers',
       buyers: '/api/buyers',
@@ -91,11 +110,17 @@ app.get('/', (req, res) => {
 });
 
 const PORT = process.env.PORT || 4000;
+const HOST = process.env.HOST;
 
 app.get('/api/health', asyncHandler(async (req, res) => {
   if (db.isPostgres) await db.pool.query('SELECT 1');
   else db.prepare('SELECT 1').get();
-  res.json({ status: 'ok', service: 'FarmLink API' });
+  res.json({
+    status: 'ok',
+    service: 'FarmLink API',
+    regressionTestMode: isRegressionTestMode,
+    ...(regressionDatabaseId ? { regressionDatabaseId } : {}),
+  });
 }));
 
 async function start() {
@@ -125,9 +150,9 @@ async function start() {
   app.use(errorHandler);
 
   return new Promise((resolve, reject) => {
-    const server = app.listen(PORT);
+    const server = HOST ? app.listen(PORT, HOST) : app.listen(PORT);
     server.once('listening', () => {
-      console.log(`FarmLink API listening on port ${PORT} (${db.isPostgres ? 'PostgreSQL' : 'SQLite development'})`);
+      console.log(`FarmLink API listening on ${HOST || 'all interfaces'}:${PORT} (${db.isPostgres ? 'PostgreSQL' : 'SQLite development'})`);
       resolve(server);
     });
     server.once('error', (error) => {

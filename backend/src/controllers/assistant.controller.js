@@ -37,22 +37,6 @@ async function chat(req, res) {
   if (message.length > 2000) {
     return res.status(400).json({ error: 'Messages must be 2000 characters or fewer.' });
   }
-  if (!isConfigured()) {
-    return res.status(503).json({
-      error: friendlyError('AI_NOT_CONFIGURED'),
-      errorCode: 'AI_NOT_CONFIGURED',
-      assistantError: true,
-      unconfigured: true,
-    });
-  }
-
-  // Load user's stored language preference (Phase 14) — request language overrides per-call
-  let langCode = language;
-  if (!langCode || !ASSISTANT_LANGUAGES.some((l) => l.code === langCode)) {
-    const user = await db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
-    langCode = user?.assistant_lang || 'en';
-  }
-
   // Build sanitized context (Phase 23) — only if user participates in the transaction
   let transactionContext = null;
   if (transactionId) {
@@ -83,6 +67,22 @@ async function chat(req, res) {
       return res.status(403).json({ error: 'You do not have access to this transaction.' });
     }
     transactionContext = buildTransactionContext(transaction, role || 'admin');
+  }
+
+  if (!isConfigured()) {
+    return res.status(503).json({
+      error: friendlyError('AI_NOT_CONFIGURED'),
+      errorCode: 'AI_NOT_CONFIGURED',
+      assistantError: true,
+      unconfigured: true,
+    });
+  }
+
+  // Load user's stored language preference (Phase 14) — request language overrides per-call
+  let langCode = language;
+  if (!langCode || !ASSISTANT_LANGUAGES.some((l) => l.code === langCode)) {
+    const user = await db.prepare('SELECT assistant_lang FROM users WHERE id = ?').get(req.user.id);
+    langCode = user?.assistant_lang || 'en';
   }
 
   const roleLabel = req.user.role === 'FARMER' ? 'farmer' : req.user.role === 'BUYER' ? 'buyer' : 'admin';

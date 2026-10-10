@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth.jsx';
 import { apiErrorMessage } from '../services/api';
@@ -31,9 +31,9 @@ export default function Login() {
     }
   }
 
-  function handleNeedsOnboarding(data) {
+  const handleNeedsOnboarding = useCallback((data) => {
     navigate('/auth/google/onboarding', { state: data });
-  }
+  }, [navigate]);
 
   return (
     <div className="min-h-[80vh] flex items-center justify-center bg-brand-50 py-12 px-4">
@@ -71,9 +71,19 @@ export default function Login() {
         <p className="text-center text-sm text-gray-500 mt-6">
           Don't have an account? <Link to="/register" className="text-brand-600 font-medium hover:underline">Sign up</Link>
         </p>
-        <div className="mt-6 pt-6 border-t border-gray-100 text-xs text-gray-400 text-center">
-          Demo accounts: farmer1@farmlink.demo / buyer1@farmlink.demo / admin@farmlink.demo — password: Password123
-        </div>
+        <p className="text-center text-xs text-gray-400 mt-2">
+          If you registered with Google, continue with Google sign-in.
+        </p>
+        {!import.meta.env.DEV && (
+          <p className="text-center text-xs text-gray-400 mt-2">
+            Local demo accounts are not provisioned in production. Sign up or use an account registered on this site.
+          </p>
+        )}
+        {import.meta.env.DEV && (
+          <div className="mt-6 pt-6 border-t border-gray-100 text-xs text-gray-400 text-center">
+            Local demo accounts: farmer1@farmlink.demo / buyer1@farmlink.demo / admin@farmlink.demo — password: Password123
+          </div>
+        )}
       </div>
     </div>
   );

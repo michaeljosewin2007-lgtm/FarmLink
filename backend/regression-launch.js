@@ -1,5 +1,70 @@
 // FINAL LAUNCH regression suite — payment, transport, transaction, support, assistant (Phases 1-26)
-const BASE = process.env.TEST_API_BASE || 'http://localhost:4000/api';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+function stopForUnsafeConfiguration(message) {
+  console.error(`Safety check failed: ${message}`);
+  process.exit(1);
+}
+
+const testApiBase = process.env.TEST_API_BASE;
+if (!testApiBase) stopForUnsafeConfiguration('TEST_API_BASE must explicitly target a local regression server.');
+let apiUrl;
+try {
+  apiUrl = new URL(testApiBase);
+} catch {
+  stopForUnsafeConfiguration('TEST_API_BASE must be a valid URL.');
+}
+if (
+  apiUrl.protocol !== 'http:'
+  || !['127.0.0.1', '::1', '[::1]'].includes(apiUrl.hostname)
+  || !apiUrl.port
+  || apiUrl.pathname !== '/api'
+  || apiUrl.username
+  || apiUrl.password
+  || apiUrl.search
+  || apiUrl.hash
+) {
+  stopForUnsafeConfiguration('TEST_API_BASE must be an explicit http://127.0.0.1:<port>/api URL.');
+}
+if (process.env.NODE_ENV !== 'test' || process.env.DATABASE_URL) {
+  stopForUnsafeConfiguration('Run with NODE_ENV=test and without DATABASE_URL.');
+}
+if (!process.env.SQLITE_DB_PATH || !path.isAbsolute(process.env.SQLITE_DB_PATH)) {
+  stopForUnsafeConfiguration('SQLITE_DB_PATH must be an explicit absolute path to a disposable test database.');
+}
+
+const testDatabasePath = path.resolve(process.env.SQLITE_DB_PATH);
+const tempRoot = `${path.resolve(os.tmpdir()).toLowerCase()}${path.sep}`;
+const normalizedTestDatabasePath = testDatabasePath.toLowerCase();
+if (
+  !normalizedTestDatabasePath.startsWith(tempRoot)
+  || !/^farmlink-regression-[a-z0-9-]{8,}\.db$/i.test(path.basename(testDatabasePath))
+) {
+  stopForUnsafeConfiguration('SQLITE_DB_PATH must be a uniquely named farmlink-regression-*.db file in the OS temp directory.');
+}
+if (!fs.existsSync(testDatabasePath)) {
+  stopForUnsafeConfiguration('The disposable SQLite database must already exist before running regressions.');
+}
+const testDatabaseStats = fs.lstatSync(testDatabasePath);
+if (!testDatabaseStats.isFile() || fs.statSync(testDatabasePath).nlink !== 1) {
+  stopForUnsafeConfiguration('The disposable SQLite database must be a standalone file, not a symlink or hard link.');
+}
+
+const db = require('./src/database/db');
+if (db.isPostgres || path.resolve(db.databasePath).toLowerCase() !== normalizedTestDatabasePath) {
+  stopForUnsafeConfiguration('The runner database must match the isolated SQLite database selected above.');
+}
+
+function databaseId(databasePath) {
+  const normalizedPath = path.resolve(databasePath);
+  const stablePath = process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
+  return crypto.createHash('sha256').update(stablePath).digest('hex');
+}
+
+const BASE = `${apiUrl.origin}${apiUrl.pathname}`;
 let pass = 0, fail = 0;
 
 function check(name, cond, extra = '') {
@@ -24,10 +89,39 @@ async function login(email) {
 }
 
 (async () => {
+  const healthResponse = await fetch(`${BASE}/health`);
+  let health;
+  try { health = await healthResponse.json(); } catch {}
+  if (
+    !healthResponse.ok
+    || health?.regressionTestMode !== true
+    || health?.regressionDatabaseId !== databaseId(testDatabasePath)
+  ) {
+    throw new Error('API server is not running in isolated regression-test mode with the selected disposable database.');
+  }
+
   const farmerTok = await login('farmer1@farmlink.demo');
   const buyerTok = await login('buyer1@farmlink.demo');
   const outsiderTok = await login('farmer3@farmlink.demo');
   const adminTok = await login('admin@farmlink.demo');
+
+  const invalidPassword = await api('POST', '/auth/login', {
+    body: { email: 'farmer1@farmlink.demo', password: 'Definitely-not-correct' },
+  });
+  check('login rejects an incorrect password without issuing a session', invalidPassword.status === 401 && !invalidPassword.data.token);
+  const listingCollection = await api('GET', '/listings');
+  check(
+    'public listing collection endpoint returns paginated JSON',
+    listingCollection.status === 200
+      && Array.isArray(listingCollection.data.listings)
+      && Number.isInteger(listingCollection.data.total)
+      && Number.isInteger(listingCollection.data.page),
+  );
+  const legacyListingSearch = await api('GET', '/listings/search');
+  check(
+    'legacy listing search endpoint remains compatible',
+    legacyListingSearch.status === 200 && Array.isArray(legacyListingSearch.data.listings),
+  );
 
   // Setup: fresh deal on farmer1's own paddy listing
   const mine = await api('GET', '/listings/mine', { token: farmerTok });
@@ -158,7 +252,6 @@ async function login(email) {
   check('AI 21: AI chat cannot change transaction state', txnAfter.data.transaction.payment_status === 'PAYMENT_CONFIRMED' && txnAfter.data.transaction.status === 'COMPLETED');
 
   // Cleanup
-  const db = require('./src/database/db');
   db.prepare('DELETE FROM support_cases WHERE transaction_id = ?').run(txnId);
   db.prepare('DELETE FROM notifications WHERE link = ?').run(`/inquiries/${inqId}`);
   db.prepare('DELETE FROM transactions WHERE id = ?').run(txnId);
